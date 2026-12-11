@@ -227,7 +227,10 @@ type app struct {
 	server        *http.Server
 	tray          *mygo.Tray
 	lastTrayClick time.Time
-	checkResults  []string
+	// Quitting is set by the tray's 退出: the window's close handler lets the
+	// app end instead of hiding the window.
+	quitting     bool
+	checkResults []string
 
 	// The global settings page.
 	settingsOpen   bool

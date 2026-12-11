@@ -44,6 +44,10 @@ func (a *app) setupTray(win *mygo.Window) {
 		a.lastTrayClick = now
 	})
 	win.OnClose(func(e *mygo.CloseEvent) {
+		if a.quitting {
+			// The quit sequence closes the window; let it end the app.
+			return
+		}
 		e.PreventDefault()
 		win.Hide() // the app lives on in the tray
 	})
@@ -78,7 +82,12 @@ func (a *app) trayMenu(win *mygo.Window) {
 				a.trayMenu(win)
 			}},
 		mygo.Separator(),
-		{Role: mygo.RoleQuit},
+		// Not Role: quitting must close the window for real, which the
+		// window's close handler only does once quitting is set.
+		{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) {
+			a.quitting = true
+			mygo.App.Quit()
+		}},
 	})
 	a.tray.SetMenu(menu)
 }

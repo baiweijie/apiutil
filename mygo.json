@@ -1,7 +1,7 @@
 {
   "name": "apiutil",
   "identifier": "com.example.apiutil",
-  "version": "0.1",
+  "version": "0.2",
   "out": "build",
   "ios": { "minimumSystemVersion": "17.0" },
   "android": { "minSdk": 26 }
