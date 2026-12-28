@@ -90,6 +90,7 @@ func allFolders(items []*item) []*item {
 func (a *app) blankEditor() {
 	a.sel = nil
 	a.name, a.method, a.rawURL = "未命名接口", "GET", ""
+	a.syncedURL = ""
 	a.query, a.path, a.headers, a.form = nil, nil, nil, nil
 	a.bodyType, a.body = "none", ""
 	a.bodyNotes, a.respNotes = nil, nil

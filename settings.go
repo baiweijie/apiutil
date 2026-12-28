@@ -311,11 +311,17 @@ func (a *app) settingsDocs(c *ui.Context) {
 			status, label = "运行中", "停止服务"
 		}
 		ui.Text(c, "状态："+status).FontSize(fs(12)).TextColor(textSecondary)
-		ui.Row(c).Children(func() {
+		ui.Row(c).Gap(8).Children(func() {
 			if smallButton(c, label).Clicked() {
 				if err := a.setDocService(a.server == nil); err != nil {
 					c.Toast(err.Error())
 				}
+			}
+			if smallButton(c, "复制本项目 MCP 地址").Clicked() {
+				a.copyMCPURL(c)
+			}
+			if smallButton(c, "复制本项目在线文档地址").Clicked() {
+				a.shareLink(c, nil)
 			}
 		})
 		ui.Text(c, "监听地址：0.0.0.0（允许局域网访问）").FontSize(fs(12)).TextColor(textMuted)
@@ -324,9 +330,11 @@ func (a *app) settingsDocs(c *ui.Context) {
 				FontSize(fs(11)).TextColor(orange)
 		}
 		ui.Text(c, "接口文档索引（浏览器查看）：").FontSize(fs(12)).TextColor(textSecondary)
-		linkRow(c, a.lanBaseURL()+"/docs")
+		linkRow(c, a.lanBaseURL()+a.docBasePath())
 		ui.Text(c, "接口文档 API 列表：").FontSize(fs(12)).TextColor(textSecondary)
-		linkRow(c, a.lanBaseURL()+"/api/documents")
+		linkRow(c, a.docsAPIURL())
+		ui.Text(c, "地址路径使用项目名称的汉语拼音（/p/<拼音>/docs、/p/<拼音>/api/documents）；换成其他项目的拼音即可查看对应项目的文档。").
+			FontSize(fs(11)).TextColor(textMuted)
 		ui.Text(c, "只读令牌（可选，留空则不校验）").FontSize(fs(12)).TextColor(textSecondary)
 		ui.TextInputBase(c, &a.creds.DocToken).Grow(1).Height(30).Padding(0, 8).
 			Radius(4).Background(bgInput).Border(1, borderColor).FontSize(fs(12))
@@ -345,6 +353,8 @@ func (a *app) settingsMCP(c *ui.Context) {
 		ui.Text(c, "MCP（AI 工具操作接口）").FontSize(fs(16)).FontWeight(600)
 		ui.Text(c, "MCP 地址（局域网内其他机器的 AI 工具也能访问）：").FontSize(fs(12)).TextColor(textSecondary)
 		linkRow(c, a.mcpURL())
+		ui.Text(c, "地址路径使用项目名称的汉语拼音（/p/<拼音>/mcp）；换成其他项目的拼音即可让 AI 工具操作对应项目，无需切换当前项目。").
+			FontSize(fs(11)).TextColor(textMuted)
 		if a.creds.DocToken == "" {
 			ui.Text(c, "未设置令牌：局域网内任何人都能通过 MCP 读写接口和文件夹，建议在「在线文档」页设置令牌。").
 				FontSize(fs(11)).TextColor(orange)
@@ -354,7 +364,7 @@ func (a *app) settingsMCP(c *ui.Context) {
 		}
 		ui.Text(c, "支持工具：list_interfaces、get_interface、create_interface、update_interface、delete_interface、search_interfaces；list_folders、create_folder、update_folder、delete_folder；list_environments、create_environment、update_environment、delete_environment、set_current_environment").
 			FontSize(fs(12)).TextColor(textMuted)
-		ui.Text(c, "AI 工具的写操作会立即反映到左侧接口树，并自动保存；接口文档随参数自动生成。").FontSize(fs(12)).TextColor(textMuted)
+		ui.Text(c, "AI 工具通过项目路径在后台读写对应项目的文件，不依赖当前打开的项目；若修改的是当前项目，界面会自动刷新。接口文档随参数自动生成。接口工具支持设置 Query 参数及其说明，以及响应示例（状态与响应体）。").FontSize(fs(12)).TextColor(textMuted)
 	})
 }
 
@@ -386,7 +396,7 @@ func (a *app) folderHeadersDialog(c *ui.Context) {
 			ui.Text(c, "文件夹请求头："+it.Name).FontSize(fs(15)).FontWeight(600)
 			ui.Text(c, "这些请求头对该文件夹及其子文件夹中的所有接口生效；接口自己的同名请求头会覆盖它们。").
 				FontSize(fs(11)).TextColor(textMuted)
-			a.paramTable(c, &it.Headers, "请求头", "值")
+			a.paramTable(c, &it.Headers, "请求头", "值", nil, false)
 			ui.Row(c).Justify(ui.End).Children(func() {
 				if smallButton(c, "完成").Clicked() {
 					a.folderHeadersOpen = false

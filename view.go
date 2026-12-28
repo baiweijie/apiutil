@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -49,24 +51,17 @@ func (a *app) view(c *ui.Context) {
 		fn()
 	}
 	a.confirmDialog(c)
+	a.projectDialog(c)
 	a.settingsDialog(c)
 	a.folderHeadersDialog(c)
 }
 
-// topBar is the window's header: New and Share, the global search, and the
-// account.
+// topBar is the window's header: the project switcher, sharing and service
+// actions.
 func (a *app) topBar(c *ui.Context) {
 	ui.Row(c).Height(52).Padding(0, 14).Gap(8).AlignItems(ui.Center).
 		Background(bgCard).BorderWidth(0, 0, 1, 0).BorderColor(borderSoft).Children(func() {
-		newBtn := ui.ButtonBase(c).Height(32).Padding(0, 13).Gap(5).Radius(6).
-			Gradient(ui.Hex("#FF8A3D"), accent, 100).Cursor(ui.CursorPointer)
-		newBtn.Children(func() {
-			ui.Icon(c, iconPlus).Size(14, 14).TextColor(white)
-			ui.Text(c, "新建").FontSize(fs(13)).FontWeight(600).TextColor(white)
-		})
-		if newBtn.Clicked() {
-			a.newRequest(c)
-		}
+		a.projectSwitcher(c)
 
 		share := ui.ButtonBase(c).Height(32).Padding(0, 12).Gap(5).Radius(6).
 			Background(bgCard).Border(1, borderColor).Cursor(ui.CursorPointer)
@@ -79,6 +74,9 @@ func (a *app) topBar(c *ui.Context) {
 		}
 		if share.Clicked() {
 			a.shareLink(c, nil) // every interface document, through the index page
+		}
+		if smallButton(c, "分享 MCP 地址").Clicked() {
+			a.copyMCPURL(c)
 		}
 
 		if smallButton(c, "同步").Clicked() {
@@ -154,9 +152,17 @@ func (a *app) sidebarSearch(c *ui.Context) {
 		if plus.Hovered() {
 			plus.Background(accentHover)
 		}
-		if plus.Clicked() {
-			a.newRequest(c)
-		}
+		plus.Menu(func(m *ui.Menu) {
+			if m.Item("新建接口").Chosen() {
+				a.deferMenu(func() { a.newRequest(c) })
+			}
+			if m.Item("新建文件夹").Chosen() {
+				a.deferMenu(func() {
+					it := a.addFolderTo(nil)
+					a.startRename(it)
+				})
+			}
+		})
 	})
 }
 
@@ -213,13 +219,13 @@ func walkFolders(items []*item, fn func(*item)) {
 	}
 }
 
-// refreshFromDisk reloads the workspace file, keeping the saved selection.
-// Unsaved edits ask first, since reloading drops them.
+// refreshFromDisk reloads the open project's file, keeping its saved
+// selection. Unsaved edits ask first, since reloading drops them.
 func (a *app) refreshFromDisk(c *ui.Context) {
 	reload := func() {
-		w, err := loadWorkspace()
+		w, err := a.loadCurrentProject()
 		if err != nil {
-			c.Toast("没有可重新加载的本地工作区文件")
+			c.Toast("没有可重新加载的本地项目文件")
 			return
 		}
 		a.roots = w.Roots
@@ -444,9 +450,25 @@ func (a *app) tabStrip(c *ui.Context) {
 			ui.Text(c, a.currentEnv).FontSize(fs(12)).TextColor(textSecondary)
 			ui.Icon(c, iconChevron).Size(11, 11).TextColor(textMuted)
 		})
-		if env.Clicked() {
-			a.openSettings(4) // 环境
-		}
+		env.Menu(func(m *ui.Menu) {
+			for i := range a.environments {
+				e := a.environments[i]
+				label := e.Name
+				if v := baseURLVar(&e); v != nil {
+					if base := strings.TrimRight(strings.TrimSpace(v.Value), "/"); base != "" {
+						label += "  " + base
+					}
+				}
+				if m.Item(label).Checked(e.Name == a.currentEnv).Chosen() {
+					a.currentEnv = e.Name
+					_ = a.persist()
+				}
+			}
+			m.Separator()
+			if m.Item("管理环境…").Chosen() {
+				a.deferMenu(func() { a.openSettings(4) })
+			}
+		})
 	})
 }
 
@@ -478,6 +500,9 @@ func (a *app) urlBar(c *ui.Context) {
 			}
 			input := ui.TextInputBase(c.Key("url"), &a.rawURL).Grow(1).Height(36).
 				Padding(0, 10).FontSize(fs(13)).Placeholder("请输入 URL")
+			if input.Changed() {
+				a.syncQueryFromURL()
+			}
 			if input.Submitted() {
 				a.send()
 			}
@@ -591,13 +616,13 @@ func (a *app) reqTabs(c *ui.Context) {
 func (a *app) reqPane(c *ui.Context) {
 	switch a.reqTab {
 	case 0:
-		a.paramTable(c, &a.headers, "参数名", "参数值")
+		a.paramTable(c, &a.headers, "参数名", "参数值", nil, false)
 	case 1:
-		a.paramTable(c, &a.query, "参数名", "参数值")
+		a.paramTable(c, &a.query, "参数名", "参数值", a.syncURLFromQuery, false)
 	case 2:
 		ui.Column(c).Grow(1).Children(func() {
 			a.pathHint(c)
-			a.paramTable(c, &a.path, "参数名", "参数值")
+			a.paramTable(c, &a.path, "参数名", "参数值", nil, false)
 		})
 	case 3:
 		a.bodyPane(c)
@@ -615,8 +640,10 @@ func (a *app) pathHint(c *ui.Context) {
 }
 
 // paramTable edits the parameters of the request: their check boxes, names,
-// values and descriptions.
-func (a *app) paramTable(c *ui.Context, list *[]param, keyTitle, valueTitle string) {
+// values and descriptions. changed, when set, runs after an edit that alters
+// what the table holds. files adds a type column and a file picker, for
+// form-data.
+func (a *app) paramTable(c *ui.Context, list *[]param, keyTitle, valueTitle string, changed func(), files bool) {
 	rows := *list
 	all := len(rows) > 0
 	for _, p := range rows {
@@ -632,9 +659,15 @@ func (a *app) paramTable(c *ui.Context, list *[]param, keyTitle, valueTitle stri
 					for i := range *list {
 						(*list)[i].On = all
 					}
+					if changed != nil {
+						changed()
+					}
 				}
 			})
 			ui.Text(c, keyTitle).FontSize(fs(12)).TextColor(textMuted).Grow(1).PaddingLeft(8)
+			if files {
+				ui.Text(c, "类型").FontSize(fs(12)).TextColor(textMuted).Width(80).PaddingLeft(8)
+			}
 			ui.Text(c, valueTitle).FontSize(fs(12)).TextColor(textMuted).Grow(1).PaddingLeft(8)
 			ui.Text(c, "描述").FontSize(fs(12)).TextColor(textMuted).Grow(1).PaddingLeft(8)
 			ui.Box(c).Width(44)
@@ -642,7 +675,7 @@ func (a *app) paramTable(c *ui.Context, list *[]param, keyTitle, valueTitle stri
 		ui.Scroll(c).Grow(1).Children(func() {
 			ui.Column(c).Children(func() {
 				for i := range rows {
-					a.paramRow(c, list, i)
+					a.paramRow(c, list, i, changed, files)
 				}
 				add := ui.Row(c).Height(36).Padding(0, 12).Gap(6).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Children(func() {
@@ -654,24 +687,51 @@ func (a *app) paramTable(c *ui.Context, list *[]param, keyTitle, valueTitle stri
 				}
 				add.OnClick(func() {
 					*list = append(*list, param{On: true})
+					if changed != nil {
+						changed()
+					}
 				})
 			})
 		})
 	})
 }
 
-func (a *app) paramRow(c *ui.Context, list *[]param, i int) {
+func (a *app) paramRow(c *ui.Context, list *[]param, i int, changed func(), files bool) {
 	rows := *list
 	p := &rows[i]
 	ui.Row(c).Height(38).Padding(0, 12).AlignItems(ui.Center).
 		BorderWidth(0, 0, 1, 0).BorderColor(borderSoft).Children(func() {
 		ui.Box(c).Width(32).Children(func() {
-			ui.Checkbox(c, &p.On, "")
+			if ui.Checkbox(c, &p.On, "").Changed() && changed != nil {
+				changed()
+			}
 		})
-		ui.TextInputBase(c, &p.Key).Grow(1).Height(34).Padding(0, 8).FontSize(fs(13)).
+		key := ui.TextInputBase(c, &p.Key).Grow(1).Height(34).Padding(0, 8).FontSize(fs(13)).
 			Placeholder("参数名")
-		ui.TextInputBase(c, &p.Value).Grow(1).Height(34).Padding(0, 8).FontSize(fs(13)).
-			Placeholder("参数值")
+		if key.Changed() && changed != nil {
+			changed()
+		}
+		if files {
+			formTypeSelect(c, p, fmt.Sprintf("form-type-%d", i))
+		}
+		if files && p.Type == "file" {
+			ui.Row(c).Grow(1).Gap(6).AlignItems(ui.Center).Children(func() {
+				name := "未选择文件"
+				if p.File != "" {
+					name = filepath.Base(p.File)
+				}
+				ui.Text(c, name).FontSize(fs(12)).TextColor(textSecondary).Grow(1).SingleLine()
+				if smallButton(c, "选择文件").Clicked() {
+					a.pickFormFile(p)
+				}
+			})
+		} else {
+			value := ui.TextInputBase(c, &p.Value).Grow(1).Height(34).Padding(0, 8).FontSize(fs(13)).
+				Placeholder("参数值")
+			if value.Changed() && changed != nil {
+				changed()
+			}
+		}
 		ui.TextInputBase(c, &p.Desc).Grow(1).Height(34).Padding(0, 8).FontSize(fs(13)).
 			Placeholder("描述")
 
@@ -685,8 +745,64 @@ func (a *app) paramRow(c *ui.Context, list *[]param, i int) {
 		}
 		del.OnClick(func() {
 			a.removeParam(list, i)
+			if changed != nil {
+				changed()
+			}
 		})
 	})
+}
+
+// formTypeSelect chooses whether a form-data field sends text or a file.
+func formTypeSelect(c *ui.Context, p *param, key string) {
+	sel := ui.SelectBase(c.Key(key), &p.Type)
+	sel.Trigger.Width(80).Height(30).Padding(0, 6).Radius(4).Gap(4).
+		AlignItems(ui.Center).Cursor(ui.CursorPointer)
+	if sel.Trigger.Hovered() {
+		sel.Trigger.Background(bgHover)
+	}
+	sel.Trigger.Children(func() {
+		label := "文本"
+		if p.Type == "file" {
+			label = "文件"
+		}
+		ui.Text(c, label).FontSize(fs(11)).TextColor(textSecondary).Grow(1).SingleLine()
+		ui.Icon(c, iconChevron).Size(9, 9).TextColor(textFaint)
+	})
+	sel.Popup(func(panel ui.Element) {
+		panel.Padding(4).Radius(6).Background(bgCard).Border(1, borderColor)
+		for _, opt := range []struct{ val, label string }{{"text", "文本"}, {"file", "文件"}} {
+			item := sel.Item(opt.val).Height(26).Padding(0, 8).Radius(4).AlignItems(ui.Center)
+			if item.Highlighted() || opt.val == p.Type {
+				item.Background(bgHover)
+			}
+			item.Children(func() {
+				ui.Text(c, opt.label).FontSize(fs(11)).TextColor(textPrimary).Grow(1)
+			})
+		}
+	})
+}
+
+// pickFormFile opens the system file picker and stores the chosen path.
+func (a *app) pickFormFile(p *param) {
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: a.win,
+			Title:  "选择要上传的文件",
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		path := paths[0]
+		if a.win != nil {
+			a.win.Update(func() {
+				p.Type = "file"
+				p.File = path
+			})
+		} else {
+			p.Type = "file"
+			p.File = path
+		}
+	}()
 }
 
 func (a *app) removeParam(list *[]param, i int) {
@@ -727,7 +843,7 @@ func (a *app) bodyPane(c *ui.Context) {
 				fieldNotesPanel(c, &a.bodyNoteRows, &a.bodyNotes, "body-note-",
 					"填写 JSON 后点「提取注释」，在这里逐字段写注释")
 			}).SplitSecond().SplitReset(320).
-				SplitLimits(ui.SplitLimits{FirstMin: 240, SecondMin: 220, SecondMax: 640}).
+				SplitLimits(ui.SplitLimits{FirstMin: 120, SecondMin: 160}).
 				Grow(1)
 			return
 		}
@@ -736,7 +852,7 @@ func (a *app) bodyPane(c *ui.Context) {
 			ui.TextArea(c, &a.body).Grow(1).Margin(12).Font(mono()).
 				FontSize(fs(12)).NoWrap().Placeholder("纯文本请求体")
 		case "form", "urlencoded":
-			a.paramTable(c, &a.form, "字段名", "字段值")
+			a.paramTable(c, &a.form, "字段名", "字段值", nil, a.bodyType == "form")
 		default:
 			centeredEmpty(c, iconFile, "没有请求体", "选择 JSON、文本或表单后在这里填写")
 		}
@@ -1101,10 +1217,22 @@ func (a *app) emptyPane(c *ui.Context, ic *ui.SVG, title, subtitle string) {
 // comments in the column beside it.
 func (a *app) responseExample(c *ui.Context) {
 	ui.Column(c).Fill().Children(func() {
+		e := a.example
+		if e == nil {
+			if a.exampleDraft == nil {
+				a.exampleDraft = &response{}
+			}
+			e = a.exampleDraft
+		}
 		ui.Row(c).Height(34).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 			Background(bgHeader).BorderWidth(0, 0, 1, 0).BorderColor(borderSoft).Children(func() {
 			ui.Text(c, "响应示例").FontSize(fs(12)).TextColor(textMuted)
 			ui.Spacer(c)
+			if e.JSON {
+				if smallButton(c, "格式化").Clicked() {
+					a.formatExample(c)
+				}
+			}
 			if a.example != nil {
 				if smallButton(c, "提取注释").Clicked() {
 					a.refreshExampleNotes()
@@ -1119,13 +1247,6 @@ func (a *app) responseExample(c *ui.Context) {
 				}
 			}
 		})
-		e := a.example
-		if e == nil {
-			if a.exampleDraft == nil {
-				a.exampleDraft = &response{}
-			}
-			e = a.exampleDraft
-		}
 		if e.Status != "" || e.Size > 0 || e.Elapsed > 0 {
 			ui.Row(c).Height(30).Padding(0, 12).Gap(12).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, e.Status).FontSize(fs(11)).FontWeight(600).TextColor(green)
@@ -1148,7 +1269,7 @@ func (a *app) responseExample(c *ui.Context) {
 			fieldNotesPanel(c, &a.respNoteRows, &a.respNotes, "example-note-",
 				"填写 JSON 后点「提取注释」，在这里逐字段写注释")
 		}).SplitSecond().SplitReset(320).
-			SplitLimits(ui.SplitLimits{FirstMin: 240, SecondMin: 220, SecondMax: 640}).
+			SplitLimits(ui.SplitLimits{FirstMin: 120, SecondMin: 160}).
 			Grow(1)
 	})
 }

@@ -29,21 +29,50 @@ var docMarkdown = goldmark.New(goldmark.WithExtensions(extension.GFM))
 //go:embed resources/github-markdown.css
 var markdownCSS string
 
+// docBasePath is the URL path of the project's document index, named by the
+// project's pinyin slug.
+func (a *app) docBasePath() string {
+	if a.currentProject == "" {
+		return "/docs"
+	}
+	return "/p/" + a.projectSlugOf(a.currentProject) + "/docs"
+}
+
+// docPath is the URL path of an interface's document, or of the index when
+// id is empty.
+func (a *app) docPath(id string) string {
+	base := a.docBasePath()
+	if id == "" {
+		return base
+	}
+	return base + "/" + id
+}
+
+// docsAPIURL is the address of the document API list of the open project.
+func (a *app) docsAPIURL() string {
+	if a.currentProject == "" {
+		return a.lanBaseURL() + "/api/documents"
+	}
+	return a.lanBaseURL() + "/p/" + a.projectSlugOf(a.currentProject) + "/api/documents"
+}
+
 // docAPIURL is the address of an interface's document API.
 func (a *app) docAPIURL(it *item) string {
 	port := a.docService.Port
 	if port == 0 {
 		port = 8080
 	}
-	return fmt.Sprintf("http://localhost:%d/api/documents/%s", port, it.ID)
+	return fmt.Sprintf("http://localhost:%d/p/%s/api/documents/%s", port, a.projectSlugOf(a.currentProject), it.ID)
 }
 
-// lanIP is the first non-loopback IPv4 address of the machine.
+// lanIP is the machine's LAN address: a 10.x address when one is present,
+// otherwise the first non-loopback IPv4 address.
 func lanIP() string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return "localhost"
 	}
+	fallback := ""
 	for _, ifc := range ifaces {
 		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
 			continue
@@ -54,9 +83,18 @@ func lanIP() string {
 		}
 		for _, addr := range addrs {
 			if ip, _, err := net.ParseCIDR(addr.String()); err == nil && ip.To4() != nil && !ip.IsLoopback() {
-				return ip.String()
+				s := ip.String()
+				if strings.HasPrefix(s, "10.") {
+					return s
+				}
+				if fallback == "" {
+					fallback = s
+				}
 			}
 		}
+	}
+	if fallback != "" {
+		return fallback
 	}
 	return "localhost"
 }
@@ -74,9 +112,9 @@ func (a *app) lanBaseURL() string {
 // index when it is nil.
 func (a *app) shareURL(it *item) string {
 	if it == nil || it.Req == nil {
-		return a.lanBaseURL() + "/docs"
+		return a.lanBaseURL() + a.docBasePath()
 	}
-	return a.lanBaseURL() + "/docs/" + it.ID
+	return a.lanBaseURL() + a.docPath(it.ID)
 }
 
 // ensureDocService starts the document service if it is stopped, so a share
@@ -165,8 +203,10 @@ type docView struct {
 	Folder  string
 	Content string
 
+	Query     []param     // the Query table
 	Body      string      // the saved request body
 	BodyNotes []fieldNote // its field comments
+	Example   *response   // the saved response example
 	RespBody  string      // the saved example's body
 	RespNotes []fieldNote // the example's field comments
 }
@@ -186,7 +226,8 @@ func (a *app) docViewOf(id string) docView {
 	v := docView{
 		Found: true, Name: it.Req.name, Method: it.Req.method,
 		Folder: strings.Join(names, " / "), Content: a.docMarkdown(it),
-		Body: it.Req.body, BodyNotes: it.Req.bodyNotes, RespNotes: it.Req.respNotes,
+		Query: it.Req.query, Body: it.Req.body, BodyNotes: it.Req.bodyNotes,
+		Example: it.Req.example, RespNotes: it.Req.respNotes,
 	}
 	if it.Req.example != nil {
 		v.RespBody = it.Req.example.Body
@@ -203,6 +244,42 @@ func (a *app) docViewOnMain(id string) docView {
 // docEntriesOnMain lists the interfaces on the main thread.
 func (a *app) docEntriesOnMain() []docEntry {
 	return onMainValue(a, func() []docEntry { return docEntries(a.snapshot()) })
+}
+
+// projectDocOnMain runs fn against a project: the live app for the open
+// project, or a copy of another project's saved file. The results of other
+// projects are read under the project file lock.
+func projectDocOnMain[T any](a *app, project string, fn func(pa *app) T) T {
+	current := onMainValue(a, func() bool {
+		if project == "" {
+			return true
+		}
+		_, ok := findProject(a.projects, project)
+		return ok && project == a.currentProject
+	})
+	if current {
+		return onMainValue(a, func() T { return fn(a) })
+	}
+	projectFileMu.Lock()
+	defer projectFileMu.Unlock()
+	res := onMainValue(a, func() projectAppResult {
+		if _, ok := findProject(a.projects, project); !ok {
+			return projectAppResult{err: fmt.Errorf("项目不存在：%s", project)}
+		}
+		pa, err := a.virtualProject(project)
+		return projectAppResult{app: pa, err: err}
+	})
+	if res.err != nil {
+		var zero T
+		return zero
+	}
+	return fn(res.app)
+}
+
+// projectAppResult is a virtual app and its error, carried out of onMainValue.
+type projectAppResult struct {
+	app *app
+	err error
 }
 
 // masked is what a secret's value reads as in a shared document.
@@ -428,9 +505,16 @@ func formTable(b *strings.Builder, form []param, substitute func(string) string)
 		b.WriteString("无。\n\n")
 		return
 	}
-	b.WriteString("| 名称 | 值 | 说明 | 启用 |\n| --- | --- | --- | --- |\n")
+	b.WriteString("| 名称 | 类型 | 值 | 说明 | 启用 |\n| --- | --- | --- | --- | --- |\n")
 	for _, f := range rows {
-		v := substitute(f.Value)
+		typ, v := "文本", substitute(f.Value)
+		if f.Type == "file" {
+			typ = "文件"
+			v = f.File
+			if v == "" {
+				v = "（未选择文件）"
+			}
+		}
 		if sensitiveName(f.Key) {
 			v = masked
 		}
@@ -438,7 +522,7 @@ func formTable(b *strings.Builder, form []param, substitute func(string) string)
 		if f.On {
 			on = "是"
 		}
-		b.WriteString("| " + mdCell(f.Key) + " | " + mdCell(v) + " | " + mdCell(f.Desc) + " | " + on + " |\n")
+		b.WriteString("| " + mdCell(f.Key) + " | " + typ + " | " + mdCell(v) + " | " + mdCell(f.Desc) + " | " + on + " |\n")
 	}
 	b.WriteString("\n")
 }
@@ -495,30 +579,40 @@ func (a *app) docRouter() *gin.Engine {
 	r.GET("/api/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "ApiUtil", "time": timeNow().Format(time.RFC3339)})
 	})
-	r.GET("/api/documents", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"documents": a.docEntriesOnMain()})
-	})
-	r.GET("/api/documents/:id", func(c *gin.Context) {
-		doc := a.docViewOnMain(c.Param("id"))
+
+	serveList := func(c *gin.Context, project string) {
+		entries := projectDocOnMain(a, project, func(pa *app) []docEntry {
+			return docEntries(pa.snapshot())
+		})
+		c.JSON(http.StatusOK, gin.H{"documents": entries})
+	}
+	serveDetail := func(c *gin.Context, project, id string) {
+		doc := projectDocOnMain(a, project, func(pa *app) docView { return pa.docViewOf(id) })
 		if !doc.Found {
 			c.JSON(http.StatusNotFound, gin.H{"error": "interface not found"})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{
-			"id": c.Param("id"), "name": doc.Name, "method": doc.Method,
+			"id": id, "name": doc.Name, "method": doc.Method,
 			"folder": doc.Folder, "content": doc.Content,
 		})
-	})
-	r.GET("/api/documents/:id/raw", func(c *gin.Context) {
-		doc := a.docViewOnMain(c.Param("id"))
+	}
+	serveRaw := func(c *gin.Context, project, id string) {
+		doc := projectDocOnMain(a, project, func(pa *app) docView { return pa.docViewOf(id) })
 		if !doc.Found {
 			c.String(http.StatusNotFound, "interface not found")
 			return
 		}
 		c.Data(http.StatusOK, "text/markdown; charset=utf-8", []byte(doc.Content))
-	})
-	r.GET("/docs/:id", func(c *gin.Context) {
-		doc := a.docViewOnMain(c.Param("id"))
+	}
+	docBase := func(project string) string {
+		if project == "" {
+			return "/docs"
+		}
+		return "/p/" + a.projectSlugOf(project) + "/docs"
+	}
+	servePage := func(c *gin.Context, project, id string) {
+		doc := projectDocOnMain(a, project, func(pa *app) docView { return pa.docViewOf(id) })
 		if !doc.Found {
 			c.String(http.StatusNotFound, "interface not found")
 			return
@@ -528,36 +622,127 @@ func (a *app) docRouter() *gin.Engine {
 			c.String(http.StatusInternalServerError, err.Error())
 			return
 		}
-		crumbs := `<nav class="crumbs"><a href="/docs">全部接口</a>`
+		base := docBase(project)
+		crumbs := `<nav class="crumbs"><a href="` + base + `">全部接口</a>`
 		if doc.Folder != "" {
 			crumbs += `<span class="sep">/</span><span>` + html.EscapeString(doc.Folder) + `</span>`
 		}
 		crumbs += `<span class="sep">/</span><span>` + html.EscapeString(doc.Name) + `</span></nav>`
-		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(docHTML(doc.Name, crumbs+b.String())))
-	})
-	r.GET("/docs", func(c *gin.Context) {
-		roots := a.snapshotFor().Roots
-		var b strings.Builder
-		if firstRequest(roots) == nil {
-			b.WriteString(`<p>暂无接口。</p>`)
-		} else {
-			b.WriteString(docIndexHTML(roots))
+		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(docHTML(doc.Name, crumbs+b.String(), base)))
+	}
+	serveIndex := func(c *gin.Context, project string) {
+		base := docBase(project)
+		body := projectDocOnMain(a, project, func(pa *app) string {
+			roots := pa.snapshot().Roots
+			var b strings.Builder
+			if firstRequest(roots) == nil {
+				b.WriteString(`<p>暂无接口。</p>`)
+			} else {
+				b.WriteString(docIndexHTML(roots, base))
+			}
+			return b.String()
+		})
+		if nav := a.docProjectNav(project); nav != "" {
+			body = nav + body
 		}
-		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(docHTML("接口文档", b.String())))
-	})
+		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(docHTML("接口文档", body, base)))
+	}
+
+	r.GET("/api/documents", func(c *gin.Context) { serveList(c, "") })
+	r.GET("/api/documents/:id", func(c *gin.Context) { serveDetail(c, "", c.Param("id")) })
+	r.GET("/api/documents/:id/raw", func(c *gin.Context) { serveRaw(c, "", c.Param("id")) })
+	r.GET("/docs/:id", func(c *gin.Context) { servePage(c, "", c.Param("id")) })
+	r.GET("/docs", func(c *gin.Context) { serveIndex(c, "") })
 	r.GET("/share/:id", func(c *gin.Context) {
 		c.Redirect(http.StatusFound, "/docs/"+c.Param("id"))
 	})
 
+	// The same document API, previews and MCP for a project named in the
+	// path, so several projects can be served at once and bookmarked.
+	scoped := r.Group("/p/:project", func(c *gin.Context) {
+		res := onMainValue(a, func() projectRefResult {
+			id, ok := a.projectRefID(c.Param("project"))
+			return projectRefResult{id: id, ok: ok}
+		})
+		if !res.ok {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "project not found"})
+			return
+		}
+		c.Set("apiutilProject", res.id)
+		c.Next()
+	})
+	scoped.GET("/api/documents", func(c *gin.Context) { serveList(c, c.GetString("apiutilProject")) })
+	scoped.GET("/api/documents/:id", func(c *gin.Context) {
+		serveDetail(c, c.GetString("apiutilProject"), c.Param("id"))
+	})
+	scoped.GET("/api/documents/:id/raw", func(c *gin.Context) {
+		serveRaw(c, c.GetString("apiutilProject"), c.Param("id"))
+	})
+	scoped.GET("/docs/:id", func(c *gin.Context) {
+		servePage(c, c.GetString("apiutilProject"), c.Param("id"))
+	})
+	scoped.GET("/docs", func(c *gin.Context) { serveIndex(c, c.GetString("apiutilProject")) })
+	scoped.GET("/share/:id", func(c *gin.Context) {
+		c.Redirect(http.StatusFound, docBase(c.GetString("apiutilProject"))+"/"+c.Param("id"))
+	})
+
 	// The MCP endpoint lets AI tools read and edit the interfaces.
 	mcp := a.mcpHandler()
-	r.Any("/mcp", gin.WrapH(mcp))
-	r.Any("/mcp/*path", gin.WrapH(mcp))
+	serveMCP := func(c *gin.Context) {
+		req := c.Request.WithContext(context.WithValue(c.Request.Context(), mcpProjectKey{}, c.GetString("apiutilProject")))
+		mcp.ServeHTTP(c.Writer, req)
+	}
+	r.Any("/mcp", serveMCP)
+	r.Any("/mcp/*path", serveMCP)
+	scoped.Any("/mcp", serveMCP)
+	scoped.Any("/mcp/*path", serveMCP)
 	return r
 }
 
-// docIndexHTML renders the folder tree with its interface links.
-func docIndexHTML(items []*item) string {
+// docProjectNav lists the projects on the online index, so another project's
+// documents can be opened by switching the path.
+func (a *app) docProjectNav(project string) string {
+	info := onMainValue(a, func() docNavInfo {
+		id := project
+		if id == "" {
+			id = a.currentProject
+		}
+		return docNavInfo{list: append([]projectInfo(nil), a.projects...), cur: id}
+	})
+	if len(info.list) <= 1 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(`<nav class="projects">项目：`)
+	for _, p := range info.list {
+		slug := p.Slug
+		if slug == "" {
+			slug = p.ID
+		}
+		if p.ID == info.cur {
+			b.WriteString(`<span class="current">` + html.EscapeString(p.Name) + `</span>`)
+		} else {
+			b.WriteString(`<a href="/p/` + slug + `/docs">` + html.EscapeString(p.Name) + `</a>`)
+		}
+	}
+	b.WriteString(`</nav>`)
+	return b.String()
+}
+
+// projectRefResult is a resolved project reference, carried out of onMainValue.
+type projectRefResult struct {
+	id string
+	ok bool
+}
+
+// docNavInfo is the project list and the current one for the index links.
+type docNavInfo struct {
+	list []projectInfo
+	cur  string
+}
+
+// docIndexHTML renders the folder tree with its interface links under base.
+func docIndexHTML(items []*item, base string) string {
 	var b strings.Builder
 	b.WriteString(`<ul class="tree">`)
 	for _, it := range items {
@@ -569,12 +754,12 @@ func docIndexHTML(items []*item) string {
 			if len(it.Kids) == 0 {
 				b.WriteString(`<ul class="tree"><li class="empty">（空文件夹）</li></ul>`)
 			} else {
-				b.WriteString(docIndexHTML(it.Kids))
+				b.WriteString(docIndexHTML(it.Kids, base))
 			}
 			b.WriteString(`</details></li>`)
 		case it.Req != nil:
 			b.WriteString(`<li class="iface"><code>` + html.EscapeString(it.Req.method) + `</code> ` +
-				`<a href="/docs/` + it.ID + `">` + html.EscapeString(it.Req.name) + `</a></li>`)
+				`<a href="` + base + `/` + it.ID + `">` + html.EscapeString(it.Req.name) + `</a></li>`)
 		}
 	}
 	b.WriteString(`</ul>`)
@@ -591,6 +776,9 @@ const pageCSS = `body{margin:0}` +
 	`.page-body{margin-top:24px}` +
 	`.crumbs{color:var(--fgColor-muted);font-size:14px;margin-bottom:16px}` +
 	`.crumbs .sep{margin:0 6px}` +
+	`.projects{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:18px;font-size:13px;color:var(--fgColor-muted)}` +
+	`.projects a{text-decoration:none}` +
+	`.projects .current{font-weight:600;color:var(--fgColor-default)}` +
 	`.page-foot{margin-top:40px;padding-top:16px;border-top:1px solid var(--borderColor-default);color:var(--fgColor-muted);font-size:12px}` +
 	`ul.tree{list-style:none;padding-left:0;margin:8px 0}` +
 	`ul.tree ul.tree{padding-left:20px;margin:4px 0 4px 6px;border-left:1px solid var(--borderColor-default)}` +
@@ -605,14 +793,14 @@ const pageCSS = `body{margin:0}` +
 
 // docHTML wraps a page in the shell of the online preview: the stylesheet, a
 // top bar and the body, which sits in .markdown-body for the GitHub look.
-func docHTML(title, body string) string {
+func docHTML(title, body, home string) string {
 	return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">` +
 		`<meta name="viewport" content="width=device-width, initial-scale=1">` +
 		`<title>` + html.EscapeString(title) + ` · ApiUtil</title>` +
 		`<link rel="stylesheet" href="/assets/github-markdown.css">` +
 		`<style>` + pageCSS + `</style></head><body>` +
 		`<div class="markdown-body page">` +
-		`<header class="page-head"><a class="page-title" href="/docs">ApiUtil 接口文档</a></header>` +
+		`<header class="page-head"><a class="page-title" href="` + home + `">ApiUtil 接口文档</a></header>` +
 		`<main class="page-body">` + body + `</main>` +
 		`<footer class="page-foot">由 ApiUtil 文档服务提供 · ` + timeNow().Format("2006-01-02 15:04") + `</footer>` +
 		`</div></body></html>`

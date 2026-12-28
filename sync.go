@@ -46,8 +46,12 @@ func (a *app) startSync() {
 	}
 	a.syncStatus = "同步中…"
 	win, cfg, token := a.win, a.sync, a.creds.GiteeToken
+	src, srcErr := a.projectPath()
 	go func() {
-		err := syncWorkspace(cfg, token)
+		err := srcErr
+		if err == nil {
+			err = syncWorkspace(src, cfg, token)
+		}
 		win.Update(func() {
 			if err != nil {
 				a.syncStatus = "失败：" + err.Error()
@@ -68,9 +72,9 @@ func gitAuth(token string) transport.AuthMethod {
 }
 
 // syncWorkspace clones or opens the Gitee repository, pulls, writes the
-// workspace into it and pushes. On a differing remote file, the old version
-// is backed up first, as the plan's local-first rule asks.
-func syncWorkspace(cfg syncConfig, token string) error {
+// project's file (src) into it and pushes. On a differing remote file, the
+// old version is backed up first, as the plan's local-first rule asks.
+func syncWorkspace(src string, cfg syncConfig, token string) error {
 	dir, err := configDir()
 	if err != nil {
 		return err
@@ -130,10 +134,6 @@ func syncWorkspace(cfg syncConfig, token string) error {
 		}
 	}
 
-	src, err := workspacePath()
-	if err != nil {
-		return err
-	}
 	data, err := os.ReadFile(src)
 	if err != nil {
 		return err

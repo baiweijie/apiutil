@@ -16,6 +16,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -41,6 +43,8 @@ type param struct {
 	Key   string
 	Value string
 	Desc  string
+	Type  string `json:",omitempty"` // "file" for a form-data file field
+	File  string `json:",omitempty"` // the path of the file to upload
 }
 
 // sentRequest is the request exactly as it went out, for the Actual Request
@@ -94,9 +98,15 @@ type request struct {
 	err     string
 }
 
-// load makes the editor show the request.
+// load makes the editor show the request. Its URL's query and its Query
+// table are brought into step, so both show the same parameters.
 func (r *request) load(a *app) {
+	r.query = queryRowsFromURL(r.url, r.query)
+	if strings.TrimSpace(r.url) != "" {
+		r.url = setURLQuery(r.url, buildQueryString(r.query))
+	}
 	a.name, a.method, a.rawURL = r.name, r.method, r.url
+	a.syncedURL = r.url
 	a.query, a.path, a.headers = r.query, r.path, r.headers
 	a.bodyType, a.body, a.form = r.bodyType, r.body, r.form
 	a.bodyNotes, a.respNotes = r.bodyNotes, r.respNotes
@@ -154,11 +164,28 @@ type app struct {
 	search       string
 	methodFilter string
 
+	// The projects, the one open, and the dialog naming one.
+	projects       []projectInfo
+	currentProject string
+	projOpen       bool
+	projRename     bool
+	projName       string
+
+	// A virtual app serves one project's saved file for an online request
+	// naming a project other than the open one; it writes only that file.
+	virtual      bool
+	keepSelected string
+	wrote        bool // a virtual app saved its project file
+
 	// The request the editor edits: the selected item's, live.
 	name   string
 	method string
 	rawURL string
 	proto  string
+
+	// syncedURL is the URL field as the Query table was last kept in step
+	// with it.
+	syncedURL string
 
 	query   []param
 	path    []param
@@ -270,20 +297,24 @@ func newApp() *app {
 		exampleNotesWidth: 320,
 	}
 	var savedSel string
-	if w, err := loadWorkspace(); err == nil && len(w.Roots) > 0 {
+	pf, changed := loadProjects()
+	a.projects, a.currentProject = pf.Projects, pf.Current
+	if changed {
+		_ = saveProjects(pf)
+	}
+	if w, err := a.loadCurrentProject(); err == nil && len(w.Roots) > 0 {
 		a.roots = w.Roots
 		a.environments = w.Environments
 		if w.CurrentEnv != "" {
 			a.currentEnv = w.CurrentEnv
 		}
-		if w.DocService.Port != 0 {
-			a.docService = w.DocService
-		}
-		if w.Sync.Branch != "" {
-			a.sync = w.Sync
-		}
-		a.fonts = w.Fonts
 		savedSel = w.Selected
+		if s, ok := loadSettings(); ok {
+			a.applySharedSettings(s)
+		} else {
+			// The settings lived in the workspace before projects existed.
+			a.applySharedSettings(settings{DocService: w.DocService, Sync: w.Sync, Fonts: w.Fonts})
+		}
 	}
 	if a.roots == nil {
 		a.roots = sampleTree()
@@ -465,6 +496,29 @@ func (a *app) formatBody(c *ui.Context) {
 	a.body = out.String()
 }
 
+// formatExample indents the JSON of the response example, saved or draft.
+func (a *app) formatExample(c *ui.Context) {
+	e := a.example
+	if e == nil {
+		e = a.exampleDraft
+	}
+	if e == nil {
+		return
+	}
+	trimmed := bytes.TrimSpace([]byte(e.Body))
+	if len(trimmed) == 0 {
+		return
+	}
+	var out bytes.Buffer
+	if err := json.Indent(&out, trimmed, "", "  "); err != nil {
+		c.Toast("响应示例不是合法的 JSON")
+		return
+	}
+	e.Body = out.String()
+	e.JSON = true
+	a.commitExampleDraft()
+}
+
 // requestURL is the URL to call: the environment's base URL in front of the
 // typed one, the path parameters replaced and the query parameters enabled.
 func (a *app) requestURL() (string, error) {
@@ -472,10 +526,11 @@ func (a *app) requestURL() (string, error) {
 }
 
 // joinBaseURL puts an environment's base URL in front of a request's own
-// URL, with exactly one slash between them.
+// URL, with exactly one slash between them. A URL that names its own scheme
+// is used as it is.
 func joinBaseURL(base, raw string) string {
 	raw = strings.TrimSpace(raw)
-	if base == "" || raw == "" {
+	if base == "" || raw == "" || strings.Contains(raw, "://") {
 		return raw
 	}
 	if strings.HasPrefix(raw, "/") {
@@ -506,13 +561,216 @@ func buildURL(raw string, query, path []param, substitute func(string) string) (
 		u.Path = strings.ReplaceAll(u.Path, "{"+p.Key+"}", v)
 	}
 	q := u.Query()
+	replaced := map[string]bool{}
 	for _, p := range query {
 		if p.On && strings.TrimSpace(p.Key) != "" {
-			q.Set(p.Key, substitute(p.Value))
+			if !replaced[p.Key] {
+				q.Del(p.Key) // the table's rows replace the URL's for that key
+				replaced[p.Key] = true
+			}
+			q.Add(p.Key, substitute(p.Value))
 		}
 	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
+}
+
+// splitURLQuery splits a typed URL at its query and fragment: base is the
+// URL before "?", query the text between "?" and "#", fragment "#" and the
+// text after it.
+func splitURLQuery(raw string) (base, query, fragment string) {
+	base, fragment = raw, ""
+	if i := strings.IndexByte(base, '#'); i >= 0 {
+		base, fragment = base[:i], base[i:]
+	}
+	if i := strings.IndexByte(base, '?'); i >= 0 {
+		base, query = base[:i], base[i+1:]
+	}
+	return base, query, fragment
+}
+
+// urlHasQuery reports whether the typed URL carries a "?" before its fragment.
+func urlHasQuery(raw string) bool {
+	if i := strings.IndexByte(raw, '#'); i >= 0 {
+		raw = raw[:i]
+	}
+	return strings.IndexByte(raw, '?') >= 0
+}
+
+// parseQueryParams reads the text after a URL's "?" as parameter rows, in
+// order, duplicates kept.
+func parseQueryParams(raw string) []param {
+	var rows []param
+	for _, part := range strings.Split(raw, "&") {
+		if part == "" {
+			continue
+		}
+		key, value, _ := strings.Cut(part, "=")
+		if decoded, err := url.QueryUnescape(key); err == nil {
+			key = decoded
+		}
+		if decoded, err := url.QueryUnescape(value); err == nil {
+			value = decoded
+		}
+		if strings.TrimSpace(key) == "" {
+			continue
+		}
+		rows = append(rows, param{On: true, Key: key, Value: value})
+	}
+	return rows
+}
+
+// encodeQueryPart escapes one query name or value. The braces of {{variables}}
+// stay readable so they are still substituted before the request goes out.
+func encodeQueryPart(s string) string {
+	return strings.NewReplacer("%7B", "{", "%7D", "}").Replace(url.QueryEscape(s))
+}
+
+// buildQueryString writes the enabled parameters as the text of a URL's query.
+func buildQueryString(params []param) string {
+	parts := make([]string, 0, len(params))
+	for _, p := range params {
+		if !p.On || strings.TrimSpace(p.Key) == "" {
+			continue
+		}
+		parts = append(parts, encodeQueryPart(p.Key)+"="+encodeQueryPart(p.Value))
+	}
+	return strings.Join(parts, "&")
+}
+
+// setURLQuery replaces the query of the typed URL, keeping its path and
+// fragment.
+func setURLQuery(rawURL, raw string) string {
+	base, _, fragment := splitURLQuery(rawURL)
+	if raw == "" {
+		return base + fragment
+	}
+	return base + "?" + raw + fragment
+}
+
+// syncQueryFromURL fills the Query table from the query in the URL field,
+// keeping the descriptions of the rows already there. Rows whose check box is
+// clear stay: they are not part of the URL.
+func (a *app) syncQueryFromURL() {
+	old := a.syncedURL
+	a.syncedURL = a.rawURL
+	_, raw, _ := splitURLQuery(a.rawURL)
+	parsed := parseQueryParams(raw)
+	// A URL that never had a query leaves the table as written there;
+	// one whose query was taken out loses its enabled rows.
+	if len(parsed) == 0 {
+		if urlHasQuery(a.rawURL) || urlHasQuery(old) {
+			var off []param
+			for _, p := range a.query {
+				if !p.On {
+					off = append(off, p)
+				}
+			}
+			a.query = off
+		}
+		return
+	}
+	a.query = parsedQueryRows(a.rawURL, a.query)
+}
+
+// parsedQueryRows turns the URL's query into rows and carries descriptions
+// over from the rows already in the table, matching them by key in order.
+// Unchecked old rows stay last.
+func parsedQueryRows(rawURL string, old []param) []param {
+	_, raw, _ := splitURLQuery(rawURL)
+	parsed := parseQueryParams(raw)
+	descs := map[string][]string{}
+	var off []param
+	for _, p := range old {
+		if !p.On {
+			off = append(off, p)
+			continue
+		}
+		if strings.TrimSpace(p.Key) != "" {
+			descs[p.Key] = append(descs[p.Key], p.Desc)
+		}
+	}
+	rows := make([]param, 0, len(parsed)+len(off))
+	for _, p := range parsed {
+		if ds := descs[p.Key]; len(ds) > 0 {
+			p.Desc = ds[0]
+			descs[p.Key] = ds[1:]
+		}
+		rows = append(rows, p)
+	}
+	return append(rows, off...)
+}
+
+// queryRowsFromToolURL is the Query table after a tool sets a request's URL:
+// the URL's query is authoritative for names and values, descriptions of
+// matching keys stay, and enabled rows the URL no longer names are dropped.
+func queryRowsFromToolURL(rawURL string, old []param) []param {
+	_, raw, _ := splitURLQuery(rawURL)
+	if len(parseQueryParams(raw)) == 0 {
+		var off []param
+		for _, p := range old {
+			if !p.On {
+				off = append(off, p)
+			}
+		}
+		return off
+	}
+	return parsedQueryRows(rawURL, old)
+}
+
+// syncURLFromQuery writes the enabled Query rows into the query of the URL
+// field. An empty URL stays empty: the rows wait for the address.
+func (a *app) syncURLFromQuery() {
+	if strings.TrimSpace(a.rawURL) == "" {
+		return
+	}
+	a.rawURL = setURLQuery(a.rawURL, buildQueryString(a.query))
+	a.syncedURL = a.rawURL
+}
+
+// queryRowsFromURL is the Query table a request opens with: the parameters
+// in its URL's query come in, matching rows keep their values and
+// descriptions, and enabled rows the URL does not name stay after them.
+// Unchecked rows stay last.
+func queryRowsFromURL(rawURL string, rows []param) []param {
+	_, raw, _ := splitURLQuery(rawURL)
+	parsed := parseQueryParams(raw)
+	if len(parsed) == 0 {
+		return rows
+	}
+	byKey := map[string][]int{}
+	for i, p := range rows {
+		if p.On && strings.TrimSpace(p.Key) != "" {
+			byKey[p.Key] = append(byKey[p.Key], i)
+		}
+	}
+	claimed := make([]bool, len(rows))
+	out := make([]param, 0, len(rows)+len(parsed))
+	for _, p := range parsed {
+		if idxs := byKey[p.Key]; len(idxs) > 0 {
+			i := idxs[0]
+			byKey[p.Key] = idxs[1:]
+			claimed[i] = true
+			row := rows[i]
+			row.On = true
+			out = append(out, row)
+			continue
+		}
+		out = append(out, p)
+	}
+	var enabled, off []param
+	for i, p := range rows {
+		if claimed[i] || strings.TrimSpace(p.Key) == "" {
+			continue
+		}
+		if p.On {
+			enabled = append(enabled, p)
+		} else {
+			off = append(off, p)
+		}
+	}
+	out = append(out, enabled...)
+	return append(out, off...)
 }
 
 // currentRequest is the editor's request as a value, for building or sharing.
@@ -567,10 +825,35 @@ func buildFrom(r *request, base string, substitute func(string) string, inherite
 		w := multipart.NewWriter(&buf)
 		n := 0
 		for _, f := range r.form {
-			if f.On && strings.TrimSpace(f.Key) != "" {
-				_ = w.WriteField(f.Key, f.Value)
-				n++
+			if !f.On || strings.TrimSpace(f.Key) == "" {
+				continue
 			}
+			if f.Type == "file" {
+				if strings.TrimSpace(f.File) == "" {
+					err = fmt.Errorf("form-data 字段 %q 未选择文件", f.Key)
+					return
+				}
+				file, e := os.Open(f.File)
+				if e != nil {
+					err = fmt.Errorf("打开文件失败：%w", e)
+					return
+				}
+				part, e := w.CreateFormFile(f.Key, filepath.Base(f.File))
+				if e != nil {
+					file.Close()
+					err = e
+					return
+				}
+				_, e = io.Copy(part, file)
+				file.Close()
+				if e != nil {
+					err = e
+					return
+				}
+			} else {
+				_ = w.WriteField(f.Key, substitute(f.Value))
+			}
+			n++
 		}
 		w.Close()
 		if n > 0 {
@@ -580,16 +863,23 @@ func buildFrom(r *request, base string, substitute func(string) string, inherite
 	case "urlencoded":
 		v := url.Values{}
 		for _, f := range r.form {
-			if f.On && strings.TrimSpace(f.Key) != "" {
-				v.Set(f.Key, f.Value)
+			if !f.On || strings.TrimSpace(f.Key) == "" {
+				continue
 			}
+			if f.Type == "file" {
+				err = fmt.Errorf("x-www-form-urlencoded 不支持文件字段 %q", f.Key)
+				return
+			}
+			v.Set(f.Key, substitute(f.Value))
 		}
 		if len(v) > 0 {
 			body = []byte(v.Encode())
 			contentType = "application/x-www-form-urlencoded"
 		}
 	}
-	if contentType != "" && headers["Content-Type"] == "" {
+	if contentType != "" {
+		// The body type owns Content-Type: a multipart body must carry the
+		// boundary this writer generated, not a header typed or inherited.
 		headers["Content-Type"] = contentType
 	}
 	return

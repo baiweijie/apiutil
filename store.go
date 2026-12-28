@@ -59,6 +59,31 @@ type credentials struct {
 	DocToken   string `json:"docToken,omitempty"`
 }
 
+// projectInfo is one project: a name and the file in the config directory
+// that holds its tree and environments.
+type projectInfo struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	File string `json:"file"`
+	Slug string `json:"slug,omitempty"` // the pinyin used in online URL paths
+}
+
+// projectsFile is projects.json: the known projects and the open one.
+type projectsFile struct {
+	Version  int           `json:"version"`
+	Current  string        `json:"current"`
+	Projects []projectInfo `json:"projects"`
+}
+
+// settings is settings.json: what every project shares, unlike the tree
+// and the environments, which each project keeps in its own file.
+type settings struct {
+	Version    int              `json:"version"`
+	DocService docServiceConfig `json:"docService"`
+	Sync       syncConfig       `json:"sync"`
+	Fonts      fontsConfig      `json:"fonts"`
+}
+
 // MarshalJSON writes the request the tree holds, without its session state.
 func (r *request) MarshalJSON() ([]byte, error) {
 	type reqJSON struct {
@@ -137,11 +162,31 @@ func configDir() (string, error) {
 }
 
 func workspacePath() (string, error) {
+	return projectFilePath("workspace.json")
+}
+
+func projectFilePath(file string) (string, error) {
 	dir, err := configDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "workspace.json"), nil
+	return filepath.Join(dir, file), nil
+}
+
+func projectsPath() (string, error) {
+	dir, err := configDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "projects.json"), nil
+}
+
+func settingsPath() (string, error) {
+	dir, err := configDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "settings.json"), nil
 }
 
 func credentialsPath() (string, error) {
@@ -169,6 +214,8 @@ func (a *app) snapshot() workspace {
 	}
 	if a.sel != nil {
 		w.Selected = a.sel.ID
+	} else if a.keepSelected != "" {
+		w.Selected = a.keepSelected
 	}
 	return w
 }
@@ -182,9 +229,10 @@ func writeFileAtomic(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
-// persist saves the workspace to disk and schedules a sync if enabled.
+// persist saves the open project to its file, the shared settings beside
+// it, and schedules a sync if enabled.
 func (a *app) persist() error {
-	path, err := workspacePath()
+	path, err := a.projectPath()
 	if err != nil {
 		return err
 	}
@@ -195,16 +243,34 @@ func (a *app) persist() error {
 	if err := writeFileAtomic(path, data); err != nil {
 		return err
 	}
+	if a.virtual {
+		a.wrote = true
+		return nil
+	}
+	if err := a.persistSettings(); err != nil {
+		return err
+	}
 	a.scheduleSync()
 	return nil
 }
 
-// loadWorkspace reads the saved workspace, or reports that there is none.
-func loadWorkspace() (*workspace, error) {
-	path, err := workspacePath()
+// persistSettings writes what the projects share: the services and fonts.
+func (a *app) persistSettings() error {
+	path, err := settingsPath()
 	if err != nil {
-		return nil, err
+		return err
 	}
+	s := settings{Version: 1, DocService: a.docService, Sync: a.sync, Fonts: a.fonts}
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
+}
+
+// loadWorkspaceFile reads the workspace stored at path, or reports that
+// there is none.
+func loadWorkspaceFile(path string) (*workspace, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -214,6 +280,82 @@ func loadWorkspace() (*workspace, error) {
 		return nil, err
 	}
 	return &w, nil
+}
+
+// loadCurrentProject reads the open project's file.
+func (a *app) loadCurrentProject() (*workspace, error) {
+	path, err := a.projectPath()
+	if err != nil {
+		return nil, err
+	}
+	return loadWorkspaceFile(path)
+}
+
+// loadProjects reads projects.json. The second result reports whether the
+// file changed and should be written back: the first start makes the old
+// workspace file the default project.
+func loadProjects() (projectsFile, bool) {
+	if path, err := projectsPath(); err == nil {
+		data, err := os.ReadFile(path)
+		var pf projectsFile
+		if err == nil && json.Unmarshal(data, &pf) == nil && len(pf.Projects) > 0 {
+			changed := false
+			if !hasProject(pf.Projects, pf.Current) {
+				pf.Current = pf.Projects[0].ID
+				changed = true
+			}
+			for i := range pf.Projects {
+				if pf.Projects[i].Slug == "" {
+					pf.Projects[i].Slug = uniqueProjectSlug(pf.Projects, pf.Projects[i].Name, pf.Projects[i].ID)
+					changed = true
+				}
+			}
+			return pf, changed
+		}
+	}
+	return projectsFile{Version: 1, Current: "p1", Projects: []projectInfo{
+		{ID: "p1", Name: "默认项目", File: "workspace.json", Slug: "morenxiangmu"},
+	}}, true
+}
+
+func hasProject(list []projectInfo, id string) bool {
+	for _, p := range list {
+		if p.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// saveProjects writes projects.json.
+func saveProjects(pf projectsFile) error {
+	path, err := projectsPath()
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(pf, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
+}
+
+// loadSettings reads the shared settings. The boolean reports whether the
+// file exists; before it did, the workspace held them.
+func loadSettings() (settings, bool) {
+	path, err := settingsPath()
+	if err != nil {
+		return settings{}, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return settings{}, false
+	}
+	var s settings
+	if err := json.Unmarshal(data, &s); err != nil {
+		return settings{}, false
+	}
+	return s, true
 }
 
 // loadCredentials reads the locally kept secrets.

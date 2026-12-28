@@ -372,7 +372,11 @@ func TestSyncWorkspace(t *testing.T) {
 	if err := a.persist(); err != nil {
 		t.Fatal(err)
 	}
-	if err := syncWorkspace(a.sync, ""); err != nil {
+	src, err := a.projectPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWorkspace(src, a.sync, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -405,7 +409,7 @@ func TestSyncWorkspace(t *testing.T) {
 	}
 
 	// A second sync with no changes is fine too.
-	if err := syncWorkspace(a.sync, ""); err != nil {
+	if err := syncWorkspace(src, a.sync, ""); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -451,6 +455,13 @@ func TestBaseURL(t *testing.T) {
 	a.rawURL = ""
 	if _, err := a.requestURL(); err == nil {
 		t.Error("an empty URL was accepted")
+	}
+
+	// A URL that carries its own scheme is used as it is, without the base URL.
+	a.rawURL = "https://other.example.com/x?page=2"
+	a.query = nil
+	if u, err := a.requestURL(); err != nil || u != "https://other.example.com/x?page=2" {
+		t.Errorf("absolute URL: %q %v", u, err)
 	}
 }
 
@@ -583,6 +594,8 @@ func TestMCPTools(t *testing.T) {
 	for _, want := range []string{
 		"list_interfaces", "get_interface", "create_interface",
 		"update_interface", "delete_interface", "search_interfaces",
+		"list_projects", "create_project", "update_project",
+		"delete_project", "set_current_project",
 	} {
 		found := false
 		for _, n := range names {
@@ -672,6 +685,170 @@ func TestMCPTools(t *testing.T) {
 	call("delete_interface", map[string]any{"id": created.ID})
 	if res := call("get_interface", map[string]any{"id": created.ID}); !res.IsError {
 		t.Error("a deleted interface should not be found")
+	}
+}
+
+// AI tools can set Query parameters with descriptions and response examples.
+func TestMCPQueryAndExample(t *testing.T) {
+	a := testApp(t)
+	ts := httptest.NewServer(a.mcpHandler())
+	defer ts.Close()
+
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil)
+	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: ts.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	textOf := func(res *mcp.CallToolResult) string {
+		return res.Content[0].(*mcp.TextContent).Text
+	}
+	call := func(name string, args map[string]any) *mcp.CallToolResult {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return res
+	}
+	idOf := func(res *mcp.CallToolResult) string {
+		var out struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(textOf(res)), &out); err != nil || out.ID == "" {
+			t.Fatalf("no id: %v %s", err, textOf(res))
+		}
+		return out.ID
+	}
+
+	// Creating with query rows writes them into the URL and keeps their
+	// descriptions; a response example is saved and its fields extracted.
+	id := idOf(call("create_interface", map[string]any{
+		"name": "用户列表", "method": "GET", "url": "https://ai.example.com/users?page=1",
+		"query": []map[string]any{
+			{"key": "page", "value": "1", "description": "页码"},
+			{"key": "size", "value": "20", "description": "每页条数"},
+		},
+		"responseExample": map[string]any{
+			"status": "200 OK", "body": `{"id": 1, "name": "张三"}`,
+		},
+	}))
+	it := findItem(a.roots, id)
+	if it == nil || it.Req == nil {
+		t.Fatalf("created interface %q not in the tree", id)
+	}
+	if it.Req.url != "https://ai.example.com/users?page=1&size=20" {
+		t.Errorf("url after creating with query: %q", it.Req.url)
+	}
+	if len(it.Req.query) != 2 || it.Req.query[0].Desc != "页码" ||
+		it.Req.query[1].Key != "size" || it.Req.query[1].Desc != "每页条数" {
+		t.Errorf("query rows: %+v", it.Req.query)
+	}
+	if it.Req.example == nil || it.Req.example.Status != "200 OK" ||
+		!it.Req.example.JSON || it.Req.example.Body != `{"id": 1, "name": "张三"}` {
+		t.Errorf("response example: %+v", it.Req.example)
+	}
+
+	var detail struct {
+		Content         string           `json:"content"`
+		QueryParams     []map[string]any `json:"queryParams"`
+		ResponseFields  []map[string]any `json:"responseFields"`
+		ResponseExample map[string]any   `json:"responseExample"`
+	}
+	text := textOf(call("get_interface", map[string]any{"id": id}))
+	if err := json.Unmarshal([]byte(text), &detail); err != nil {
+		t.Fatalf("get: %v %s", err, text)
+	}
+	if len(detail.QueryParams) != 2 ||
+		detail.QueryParams[0]["key"] != "page" || detail.QueryParams[0]["description"] != "页码" ||
+		detail.QueryParams[1]["value"] != "20" || detail.QueryParams[1]["enabled"] != true {
+		t.Errorf("query params from get: %+v", detail.QueryParams)
+	}
+	if detail.ResponseExample == nil || detail.ResponseExample["status"] != "200 OK" ||
+		detail.ResponseExample["body"] != `{"id": 1, "name": "张三"}` || detail.ResponseExample["json"] != true {
+		t.Errorf("response example from get: %+v", detail.ResponseExample)
+	}
+	if len(detail.ResponseFields) != 2 || detail.ResponseFields[0]["path"] != "id" {
+		t.Errorf("response fields from the example: %+v", detail.ResponseFields)
+	}
+	for _, want := range []string{"页码", "每页条数", "200 OK"} {
+		if !strings.Contains(detail.Content, want) {
+			t.Errorf("generated doc missing %q: %s", want, detail.Content)
+		}
+	}
+
+	// Updating replaces the Query rows and the example; a disabled row stays
+	// in the table but out of the URL.
+	call("update_interface", map[string]any{
+		"id": id,
+		"query": []map[string]any{
+			{"key": "page", "value": "2", "description": "页码（新）"},
+			{"key": "debug", "value": "1", "description": "调试模式", "disabled": true},
+		},
+		"responseExample": map[string]any{"status": "201 Created", "body": `{"ok": true}`},
+		"responseNotes":   []map[string]any{{"path": "ok", "note": "成功"}},
+	})
+	it = findItem(a.roots, id)
+	if it.Req.url != "https://ai.example.com/users?page=2" {
+		t.Errorf("url after update: %q", it.Req.url)
+	}
+	if len(it.Req.query) != 2 || it.Req.query[0].Desc != "页码（新）" ||
+		it.Req.query[1].On || it.Req.query[1].Desc != "调试模式" {
+		t.Errorf("query rows after update: %+v", it.Req.query)
+	}
+	if it.Req.example == nil || it.Req.example.Status != "201 Created" ||
+		it.Req.example.Body != `{"ok": true}` || !it.Req.example.JSON {
+		t.Errorf("example after update: %+v", it.Req.example)
+	}
+	text = textOf(call("get_interface", map[string]any{"id": id}))
+	detail.QueryParams, detail.ResponseFields, detail.ResponseExample = nil, nil, nil
+	if err := json.Unmarshal([]byte(text), &detail); err != nil {
+		t.Fatalf("get again: %v %s", err, text)
+	}
+	if len(detail.QueryParams) != 2 || detail.QueryParams[1]["key"] != "debug" ||
+		detail.QueryParams[1]["enabled"] != false || detail.QueryParams[1]["description"] != "调试模式" {
+		t.Errorf("query params after update: %+v", detail.QueryParams)
+	}
+	if detail.ResponseExample["status"] != "201 Created" ||
+		len(detail.ResponseFields) != 1 || detail.ResponseFields[0]["note"] != "成功" {
+		t.Errorf("example after update from get: %+v %+v", detail.ResponseExample, detail.ResponseFields)
+	}
+
+	// Setting only the URL takes the URL's query as the rows, keeping the
+	// descriptions of the keys it still has.
+	call("update_interface", map[string]any{
+		"id": id, "url": "https://ai.example.com/users?page=3&keyword=张",
+	})
+	it = findItem(a.roots, id)
+	if len(it.Req.query) != 3 ||
+		it.Req.query[0].Key != "page" || it.Req.query[0].Value != "3" || it.Req.query[0].Desc != "页码（新）" ||
+		it.Req.query[1].Key != "keyword" || it.Req.query[1].Value != "张" ||
+		it.Req.query[2].Key != "debug" || it.Req.query[2].On {
+		t.Errorf("query rows after url update: %+v", it.Req.query)
+	}
+	if it.Req.url != "https://ai.example.com/users?page=3&keyword=%E5%BC%A0" {
+		t.Errorf("url after url update: %q", it.Req.url)
+	}
+
+	// A URL's query fills the Query table when no table is given.
+	plain := idOf(call("create_interface", map[string]any{
+		"name": "直接 URL", "url": "https://ai.example.com/list?page=1&status=",
+	}))
+	if r := findItem(a.roots, plain).Req; len(r.query) != 2 || r.query[0].Key != "page" ||
+		r.query[1].Key != "status" || r.query[1].Value != "" {
+		t.Errorf("query rows from the URL: %+v", r.query)
+	}
+
+	// Clearing the example leaves nothing behind.
+	call("update_interface", map[string]any{"id": id, "clearResponseExample": true})
+	it = findItem(a.roots, id)
+	if it.Req.example != nil {
+		t.Errorf("the example was not cleared: %+v", it.Req.example)
+	}
+	text = textOf(call("get_interface", map[string]any{"id": id}))
+	if strings.Contains(text, `"responseExample": {`) || !strings.Contains(text, `"responseExample": null`) {
+		t.Errorf("cleared example still returned: %s", text)
 	}
 }
 
@@ -834,6 +1011,94 @@ func TestMCPEnvTools(t *testing.T) {
 	}
 }
 
+// The project tools list, create, switch, rename and delete projects, and
+// the interface tools follow the open one.
+func TestMCPProjectTools(t *testing.T) {
+	a := testApp(t)
+	ts := httptest.NewServer(a.mcpHandler())
+	defer ts.Close()
+
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil)
+	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: ts.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	textOf := func(res *mcp.CallToolResult) string {
+		return res.Content[0].(*mcp.TextContent).Text
+	}
+	call := func(name string, args map[string]any) *mcp.CallToolResult {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return res
+	}
+
+	list := textOf(call("list_projects", nil))
+	for _, want := range []string{"默认项目", "workspace.json", `"current": true`} {
+		if !strings.Contains(list, want) {
+			t.Errorf("list missing %q: %s", want, list)
+		}
+	}
+
+	// A new project opens at once, with its own tree.
+	var created struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		File    string `json:"file"`
+		Current bool   `json:"current"`
+	}
+	res := call("create_project", map[string]any{"name": "AI 项目"})
+	if err := json.Unmarshal([]byte(textOf(res)), &created); err != nil ||
+		created.ID == "" || created.Name != "AI 项目" || !created.Current {
+		t.Fatalf("create: %v %s", err, textOf(res))
+	}
+	if created.File != "project-"+created.ID+".json" {
+		t.Errorf("project file %q", created.File)
+	}
+	if a.projectName() != "AI 项目" {
+		t.Errorf("the created project is not open: %q", a.projectName())
+	}
+	call("create_interface", map[string]any{"name": "只属于二", "method": "GET", "url": "/two"})
+
+	// Switching projects switches the tree the interface tools see.
+	if res := call("set_current_project", map[string]any{"id": "p1"}); res.IsError {
+		t.Fatalf("switch back: %s", textOf(res))
+	}
+	if list := textOf(call("list_interfaces", nil)); strings.Contains(list, "只属于二") {
+		t.Errorf("the other project's interface is visible: %s", list)
+	}
+	call("set_current_project", map[string]any{"id": created.ID})
+	if list := textOf(call("list_interfaces", nil)); !strings.Contains(list, "只属于二") {
+		t.Errorf("the project's own interface is missing: %s", list)
+	}
+
+	// Renaming keeps the interface and the file.
+	call("update_project", map[string]any{"id": created.ID, "name": "AI 项目改"})
+	if a.projectName() != "AI 项目改" {
+		t.Errorf("rename: %q", a.projectName())
+	}
+	if list := textOf(call("list_interfaces", nil)); !strings.Contains(list, "只属于二") {
+		t.Errorf("rename lost the interfaces: %s", list)
+	}
+
+	// Deleting the open project opens the first that remains; the last
+	// project cannot be deleted.
+	call("delete_project", nil)
+	if a.projectName() != "默认项目" {
+		t.Errorf("after delete: %q", a.projectName())
+	}
+	if res := call("delete_project", nil); !res.IsError {
+		t.Error("the last project was deleted")
+	}
+	if res := call("set_current_project", map[string]any{"id": created.ID}); !res.IsError {
+		t.Error("a deleted project was opened")
+	}
+}
+
 // The live response lists a stream's events, and its raw text on demand.
 func TestStreamPane(t *testing.T) {
 	a := testApp(t)
@@ -907,7 +1172,7 @@ func TestJSONFieldNotesUI(t *testing.T) {
 	if err := tt.Click("响应示例"); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"提取注释", "清除示例"} {
+	for _, want := range []string{"格式化", "提取注释", "清除示例"} {
 		if !tt.HasText(want) {
 			t.Errorf("example pane missing %q: %q", want, tt.Texts())
 		}
@@ -920,6 +1185,17 @@ func TestJSONFieldNotesUI(t *testing.T) {
 	tt.Frame()
 	if len(a.respNoteRows) != 2 || a.respNoteRows[1].Path != "title" || a.respNoteRows[1].Type != "string" {
 		t.Errorf("the example rows were not re-extracted: %+v", a.respNoteRows)
+	}
+
+	// 格式化 indents the saved example's JSON. The request body leaves the
+	// JSON view so its own 格式化 button is not the one clicked.
+	a.bodyType = "none"
+	tt.Frame()
+	if err := tt.Click("格式化"); err != nil {
+		t.Fatal(err)
+	}
+	if a.example.Body != "{\n  \"id\": 42,\n  \"title\": \"t\"\n}" {
+		t.Errorf("formatted example: %q", a.example.Body)
 	}
 }
 
@@ -949,6 +1225,12 @@ func TestExampleHandEdit(t *testing.T) {
 	}
 	if len(a.respNoteRows) != 1 || a.respNoteRows[0].Path != "id" || a.respNoteRows[0].Type != "number" {
 		t.Errorf("the example fields were not extracted: %+v", a.respNoteRows)
+	}
+	if err := tt.Click("格式化"); err != nil {
+		t.Fatal(err)
+	}
+	if a.example.Body != "{\n  \"id\": 1\n}" {
+		t.Errorf("formatted example: %q", a.example.Body)
 	}
 	if err := tt.Click("清除示例"); err != nil {
 		t.Fatal(err)
@@ -1096,6 +1378,27 @@ func TestTopBarSharesAllDocs(t *testing.T) {
 	}
 }
 
+// The top bar also shares the current project's MCP address.
+func TestTopBarSharesMCP(t *testing.T) {
+	a := testApp(t)
+	a.docService.Port = freePort(t)
+	t.Cleanup(func() {
+		if a.server != nil {
+			_ = a.setDocService(false)
+		}
+	})
+	tt := ui.NewTester(a.view, 1400, 900)
+	if err := tt.Click("分享 MCP 地址"); err != nil {
+		t.Fatal(err)
+	}
+	if url := tt.Clipboard(); !strings.HasSuffix(url, "/p/morenxiangmu/mcp") {
+		t.Errorf("top-bar MCP share copied %q", url)
+	}
+	if a.server == nil {
+		t.Error("sharing MCP did not start the document service")
+	}
+}
+
 // Folder headers reach descendants, and the closer folder or the request
 // itself wins.
 func TestInheritedHeaders(t *testing.T) {
@@ -1168,6 +1471,41 @@ func TestSettingsPage(t *testing.T) {
 	if !tt.HasText("MCP 地址（局域网内其他机器的 AI 工具也能访问）：") ||
 		!tt.HasText("/mcp") || !tt.HasText("list_interfaces") {
 		t.Errorf("MCP page missing its link: %q", tt.Texts())
+	}
+}
+
+// The online docs page copies this project's MCP and document addresses.
+func TestSettingsCopyProjectURLs(t *testing.T) {
+	a := testApp(t)
+	a.docService.Port = freePort(t)
+	t.Cleanup(func() {
+		if a.server != nil {
+			_ = a.setDocService(false)
+		}
+	})
+	tt := ui.NewTester(a.view, 1400, 900)
+	if err := tt.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("在线文档"); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"复制本项目 MCP 地址", "复制本项目在线文档地址"} {
+		if !tt.HasText(want) {
+			t.Errorf("copy button missing %q: %q", want, tt.Texts())
+		}
+	}
+	if err := tt.Click("复制本项目在线文档地址"); err != nil {
+		t.Fatal(err)
+	}
+	if url := tt.Clipboard(); !strings.HasSuffix(url, "/p/morenxiangmu/docs") {
+		t.Errorf("copied docs address %q", url)
+	}
+	if err := tt.Click("复制本项目 MCP 地址"); err != nil {
+		t.Fatal(err)
+	}
+	if url := tt.Clipboard(); !strings.HasSuffix(url, "/p/morenxiangmu/mcp") {
+		t.Errorf("copied MCP address %q", url)
 	}
 }
 
@@ -1291,5 +1629,278 @@ func TestIDsAfterReload(t *testing.T) {
 		if added.ID == it.ID {
 			t.Errorf("new item reused ID %q", added.ID)
 		}
+	}
+}
+
+// Online docs and MCP take the project from the URL path, reading and
+// editing that project's file while the window keeps its own project open.
+func TestProjectScopedOnline(t *testing.T) {
+	a := testApp(t)
+	a.renameProject("项目一")
+	s1, s2 := "xiangmuyi", "xiangmuer"
+	if a.projectSlugOf("p1") != s1 {
+		t.Fatalf("p1 slug %q", a.projectSlugOf("p1"))
+	}
+	p1Req := a.addRequestTo(nil)
+	p1Req.Req.name, p1Req.Req.url = "项目一接口", "https://one.example.com/ping"
+	if err := a.persist(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.createProject("项目二"); err != nil {
+		t.Fatal(err)
+	}
+	if a.projectSlugOf("p2") != s2 {
+		t.Fatalf("p2 slug %q", a.projectSlugOf("p2"))
+	}
+	p2Req := a.addRequestTo(nil)
+	p2Req.Req.name, p2Req.Req.method, p2Req.Req.url = "项目二接口", "POST", "https://two.example.com/items"
+	if err := a.persist(); err != nil {
+		t.Fatal(err)
+	}
+	a.switchProject("p1")
+	if a.currentProject != "p1" {
+		t.Fatalf("current project %q", a.currentProject)
+	}
+
+	r := a.docRouter()
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w
+	}
+
+	if w := get("/p/" + s2 + "/api/documents"); w.Code != 200 ||
+		!strings.Contains(w.Body.String(), "项目二接口") || strings.Contains(w.Body.String(), "项目一接口") {
+		t.Errorf("p2 list: %d %s", w.Code, w.Body.String())
+	}
+	if w := get("/p/" + s1 + "/api/documents"); w.Code != 200 ||
+		!strings.Contains(w.Body.String(), "项目一接口") || strings.Contains(w.Body.String(), "项目二接口") {
+		t.Errorf("p1 list: %d %s", w.Code, w.Body.String())
+	}
+	if w := get("/api/documents"); w.Code != 200 || !strings.Contains(w.Body.String(), "项目一接口") {
+		t.Errorf("current list: %d %s", w.Code, w.Body.String())
+	}
+	if w := get("/p/" + s2 + "/docs/" + p2Req.ID); w.Code != 200 ||
+		!strings.Contains(w.Body.String(), "项目二接口") || !strings.Contains(w.Body.String(), `href="/p/`+s2+`/docs"`) {
+		t.Errorf("p2 page: %d %.300s", w.Code, w.Body.String())
+	}
+	if w := get("/p/nope/docs"); w.Code != http.StatusNotFound {
+		t.Errorf("unknown project page: %d", w.Code)
+	}
+	index := get("/p/" + s2 + "/docs").Body.String()
+	for _, want := range []string{`href="/p/` + s2 + `/docs/` + p2Req.ID + `"`, `href="/p/` + s1 + `/docs"`, "项目二接口"} {
+		if !strings.Contains(index, want) {
+			t.Errorf("p2 index missing %q: %.400s", want, index)
+		}
+	}
+	if w := get("/p/nope/api/documents"); w.Code != http.StatusNotFound {
+		t.Errorf("unknown project: %d", w.Code)
+	}
+	if w := get("/p/p1/docs"); w.Code != http.StatusNotFound {
+		t.Errorf("the old p1 path should no longer resolve: %d", w.Code)
+	}
+
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+	connect := func(endpoint string) *mcp.ClientSession {
+		client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil)
+		cs, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: endpoint}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cs
+	}
+	call := func(cs *mcp.ClientSession, name string, args map[string]any) string {
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return res.Content[0].(*mcp.TextContent).Text
+	}
+
+	cs2 := connect(ts.URL + "/p/" + s2 + "/mcp")
+	defer cs2.Close()
+	list2 := call(cs2, "list_interfaces", nil)
+	if !strings.Contains(list2, "项目二接口") || strings.Contains(list2, "项目一接口") ||
+		!strings.Contains(list2, "/p/"+s2+"/docs/"+p2Req.ID) {
+		t.Errorf("p2 MCP list: %s", list2)
+	}
+	call(cs2, "create_interface", map[string]any{
+		"name": "AI 写入项目二", "method": "POST", "url": "https://two.example.com/new",
+	})
+	if a.currentProject != "p1" {
+		t.Errorf("the scoped MCP switched the open project to %q", a.currentProject)
+	}
+	for _, it := range allRequests(a.roots) {
+		if it.Req.name == "AI 写入项目二" {
+			t.Error("the p1 tree was changed by a p2 MCP call")
+		}
+	}
+	if !strings.Contains(call(cs2, "list_interfaces", nil), "AI 写入项目二") {
+		t.Error("the p2 MCP did not see its own edit")
+	}
+	if w := get("/p/" + s2 + "/api/documents"); !strings.Contains(w.Body.String(), "AI 写入项目二") {
+		t.Errorf("the p2 document API did not see the MCP edit: %s", w.Body.String())
+	}
+	cs1 := connect(ts.URL + "/p/" + s1 + "/mcp")
+	defer cs1.Close()
+	list1 := call(cs1, "list_interfaces", nil)
+	if !strings.Contains(list1, "项目一接口") || strings.Contains(list1, "AI 写入项目二") ||
+		strings.Contains(list1, "项目二接口") {
+		t.Errorf("p1 MCP list: %s", list1)
+	}
+
+	// The edit lives in the second project's file, which the window loads
+	// when it switches to it.
+	a.switchProject("p2")
+	found := false
+	for _, it := range allRequests(a.roots) {
+		if it.Req.name == "AI 写入项目二" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the MCP edit to the other project was not saved")
+	}
+}
+
+// The environment pill drops down every environment with its base URL, and
+// choosing one switches the current project's environment.
+func TestEnvDropdown(t *testing.T) {
+	a := testApp(t)
+	tt := ui.NewTester(a.view, 1400, 900)
+	if err := tt.Click("本地环境"); err != nil {
+		t.Fatal(err)
+	}
+	items := tt.Menu()
+	var dev, prod string
+	for _, it := range items {
+		if strings.HasPrefix(it, "开发环境") && strings.Contains(it, "https://dev.example.com") {
+			dev = it
+		}
+		if strings.HasPrefix(it, "生产环境") && strings.Contains(it, "https://api.example.com") {
+			prod = it
+		}
+	}
+	if dev == "" || prod == "" {
+		t.Fatalf("environment menu missing name+address: %v", items)
+	}
+	if err := tt.ChooseMenuItem(prod); err != nil {
+		t.Fatal(err)
+	}
+	if a.currentEnv != "生产环境" {
+		t.Errorf("current environment %q", a.currentEnv)
+	}
+}
+
+// The sidebar plus button can create a folder as well as an interface.
+func TestSidebarNewFolder(t *testing.T) {
+	a := testApp(t)
+	tt := ui.NewTester(a.view, 1400, 900)
+	tt.ClickAt(248, 78) // the plus button at the right of the search row
+	tt.Frame()
+	if err := tt.ChooseMenuItem("新建文件夹"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	found := false
+	for _, it := range a.roots {
+		if it.Folder && it.Name == "新建文件夹" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no new folder: %+v", a.roots)
+	}
+	if a.renaming == nil {
+		t.Error("the new folder should start renaming")
+	}
+}
+
+// The form-data table lets a field switch to a file and pick one.
+func TestFormFileTypeUI(t *testing.T) {
+	a := testApp(t)
+	a.bodyType = "form"
+	a.form = []param{{On: true, Key: "avatar"}}
+	tt := ui.NewTester(a.view, 1400, 900)
+	if err := tt.Click("Body"); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"类型", "文本"} {
+		if !tt.HasText(want) {
+			t.Errorf("form table missing %q: %q", want, tt.Texts())
+		}
+	}
+	// The body-type chips also include 文本, so click the row's type select
+	// by its place under the 类型 column header.
+	typeHead, ok := tt.Find("类型")
+	if !ok {
+		t.Fatal("no 类型 column")
+	}
+	tt.ClickAt(typeHead.X+typeHead.W/2, typeHead.Y+typeHead.H+20)
+	tt.Frame()
+	if err := tt.Click("文件"); err != nil {
+		t.Fatal(err)
+	}
+	if a.form[0].Type != "file" {
+		t.Errorf("field type %q", a.form[0].Type)
+	}
+	for _, want := range []string{"选择文件", "未选择文件"} {
+		if !tt.HasText(want) {
+			t.Errorf("file field missing %q: %q", want, tt.Texts())
+		}
+	}
+}
+
+// Typing a URL with a query in the URL field fills the Query table, and
+// editing the table writes the query back into the URL.
+func TestQueryURLSyncUI(t *testing.T) {
+	a := testApp(t)
+	tt := ui.NewTester(a.view, 1400, 900)
+	a.newRequestSilent()
+	tt.Frame()
+
+	base, ok := tt.Find("http://localhost:8080")
+	if !ok {
+		t.Fatal("no base URL prefix to line the URL field up by")
+	}
+	tt.ClickAt(base.X+base.W+120, base.Y+base.H/2)
+	tt.Frame()
+	tt.Type("/api/user/list?page=1&size=10")
+	tt.Frame()
+	if len(a.query) != 2 || a.query[0].Key != "page" || a.query[0].Value != "1" ||
+		a.query[1].Key != "size" || a.query[1].Value != "10" {
+		t.Fatalf("rows after typing the URL: %+v", a.query)
+	}
+
+	// Editing the first row's value rewrites the URL's query.
+	keyHead, ok := tt.Find("参数名")
+	if !ok {
+		t.Fatal("no parameter table header")
+	}
+	valueHead, ok := tt.Find("参数值")
+	if !ok {
+		t.Fatal("no value column")
+	}
+	rowY := keyHead.Y + keyHead.H/2 + 36
+	tt.ClickAt(valueHead.X+valueHead.W/2, rowY)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("2")
+	tt.Frame()
+	if a.query[0].Value != "2" || a.rawURL != "/api/user/list?page=2&size=10" {
+		t.Errorf("after editing the value: %q %+v", a.rawURL, a.query)
+	}
+
+	// Unchecking the first row takes it out of the URL.
+	tt.ClickAt(keyHead.X-16, rowY)
+	tt.Frame()
+	if a.query[0].On || a.rawURL != "/api/user/list?size=10" {
+		t.Errorf("after unchecking the row: %q %+v", a.rawURL, a.query)
+	}
+	tt.ClickAt(keyHead.X-16, rowY)
+	tt.Frame()
+	if !a.query[0].On || a.rawURL != "/api/user/list?page=2&size=10" {
+		t.Errorf("after checking the row again: %q %+v", a.rawURL, a.query)
 	}
 }
